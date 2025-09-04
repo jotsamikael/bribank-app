@@ -1,0 +1,141 @@
+# BRIBANK — .cursorrules
+
+## 0) Project purpose
+Android app (Kotlin + Jetpack Compose) for bank employees to **enroll new clients in remote areas** with offline-first capture and secure sync. Core features:
+- Capture **selfie**, **ID front/back**, **signed form** (stored as encrypted files).
+- Collect **personal info** (name, email, phone, date of birth, region/town/address).
+- **Remote configuration** of server host/port/security key/device id.
+- **Auth** via email + password → store **Bearer token**.
+- **Health check** (green/red dot) on Home for server availability.
+
+---
+
+## 1) Tech stack & major libraries
+- UI: **Jetpack Compose (Material 3, Navigation)**
+- State: **ViewModel**, **StateFlow/MutableState**
+- DI: **Hilt**
+- DB: **Room** (`BribankDatabase`) — **version = 1, exportSchema = false**
+- Network: **Retrofit** (via **DynamicRetrofit**), **OkHttp** with **@Named interceptors** (auth/json), **Moshi**
+- Storage: **DataStore Preferences** (SessionStore) for token; **app-specific files** for images
+- Background: **WorkManager** (planned for sync)
+- Build tools: **KSP** for Room/Hilt
+
+---
+
+## 2) Current architecture (Clean-ish MVVM)
+**Layers**
+- `ui/` (Compose screens)
+- `viewmodel/` (presentation logic)
+- `domain/` (use cases – light for now)
+- `data/`
+  - `local/` → Room (`BribankDatabase`, DAOs, Entities)
+  - `remote/` → APIs, `DynamicRetrofit`
+  - `datasource/` → abstractions over local/remote
+  - `repository/` → app-facing data entry points
+  - `session/` → `SessionStore` (DataStore)
+- `di/` → Hilt modules (`AppModule`, `NetworkModule`, optional `BindingsModule`)
+- `core/` (or `deviceService/`) → cross-cutting helpers like `DeviceIdProvider`
+
+**Navigation flow**
+1. **Bootstrap**: if no remote config → `RemoteConfigScreen`; else → `Home`
+2. **Home**: shows **server health dot**; account icon → **Login**
+3. **Login**: on success, bearer token stored; subsequent calls auto-add `Authorization`
+
+---
+
+## 3) What’s implemented so far
+
+### Data layer
+- **Room DB**: `BribankDatabase` with entities
+  - `RemoteConfigEntity` (id=1 single row; host, port, securityKey, deviceSerial)
+  - `EnrolmentEntity` (local auto ID; fields for person + file paths; status, timestamps)
+  - `UserEntity` (present; fields evolve)
+- **DAOs**: `remoteConfigDao()`, `enrolmentDao()`, `userDao()`
+- **SessionStore**: DataStore for **token** (`token()`, `tokenFlow()`, `setToken()`)
+
+### Networking
+- **DynamicRetrofit**: builds Retrofit **on demand** from DB config and **caches** it; rebuilds if host/port change
+- **NetworkModule**:
+  - `OkHttpClient` singleton
+  - `@Named("jsonHeader")` interceptor → sets `Content-Type: application/json` on POST
+  - `@Named("auth")` interceptor → reads token from SessionStore, sets `Authorization: Bearer …`
+  - `HttpLoggingInterceptor` (BASIC)
+  - `Moshi` singleton
+- **RemoteConfigDataSourceImpl**: uses `DynamicRetrofit.create<RemoteConfigApi>()` inside suspend call
+
+### Device & security
+- **DeviceIdProvider**: returns stable device identifier (`ANDROID_ID` or cached UUID fallback)
+- **Validators**: IP/domain regex, port 1..65535, security key rules
+- **UI event bus** in ViewModels for **toasts** (no Toast inside VM)
+
+### UI/VM
+- **RemoteConfigurationViewModel**: form state, validation, success flag, one-shot UI events
+- **Home**: health polling → green/gray/red dot
+- **Login**: planned/partial; repo stores token into SessionStore
+
+---
+
+## 4) Rules & constraints for Cursor
+
+### 4.1 Retrofit / networking
+- **Do NOT** reintroduce a global `Retrofit` singleton or `APP_BASE_URL`.
+- Always obtain APIs via: `dynRetrofit.create<MyApi>()` **inside** suspend functions.
+- Keep `OkHttpClient` & `Moshi` as **singletons** provided by `NetworkModule`.
+- Maintain `@Named("auth")` and `@Named("jsonHeader")` qualifiers for interceptors.
+- When adding endpoints, create `interface MyApi` with relative paths (no absolute baseUrl).
+
+### 4.2 DI (Hilt)
+- Database and DAOs must be **provided** from `AppModule`:
+  - `provideDb(Context): BribankDatabase`
+  - `provideRemoteConfigDao(db)`, `provideEnrolmentDao(db)`, `provideUserDao(db)`
+- Data sources & repositories: prefer `@Binds` in a `BindingsModule` if there’s an interface + impl.
+- If Hilt reports **MissingBinding** for a DAO/type, add a `@Provides` or `@Binds` as appropriate.
+
+### 4.3 Storage
+- **Sensitive images** (selfie/ID/signed form) are **files** (app-specific dir). Room stores **paths + checksums** only.
+- Tokens live in **DataStore** via `SessionStore`. Do **not** store tokens in Room.
+
+### 4.4 UI / Compose
+- ViewModels expose state via `StateFlow`/`mutableStateOf`.
+- No `Toast` in ViewModels → use **UI event** channel + `LaunchedEffect` in Composable.
+- Provide meaningful `contentDescription` for icons; use Material 3 components.
+
+### 4.5 Error handling
+- Map HTTP/IO errors to user-friendly messages. On 401 → clear token and route to Login.
+- Remote config errors: keep a retry path; allow editing config from Home (tap health dot).
+
+### 4.6 Security (guidance)
+- Keep `https` only; later add **certificate pinning** and **HMAC** signing with `securityKey`.
+- Block screenshots on sensitive screens (config, login, capture).
+- No PII in logs.
+
+---
+
+## 5) Directory guide (typical)
+app/
+└─ src/main/java/com/example/bribank/
+├─ ui/… # Compose screens
+├─ viewmodel/… # ViewModels (Hilt)
+├─ data/
+│ ├─ local/
+│ │ ├─ BribankDatabase.kt
+│ │ ├─ entity/…
+│ │ └─ dao/…
+│ ├─ remote/
+│ │ ├─ DynamicRetrofit.kt
+│ │ └─ api/ (AuthApi, RemoteConfigApi, HealthApi, …)
+│ ├─ datasource/… # interfaces + impls
+│ ├─ repository/… # app-facing repos
+│ └─ session/SessionStore.kt
+├─ deviceService/DeviceIdProvider.kt
+└─ di/
+├─ AppModule.kt # DB, DAOs, SessionStore
+├─ NetworkModule.kt # OkHttp, Interceptors (@Named), Moshi
+└─ BindingsModule.kt # @Binds for DS/Repo (optional)
+
+7) Known decisions / non-goals
+No static APP_BASE_URL.
+
+No ViewModel → Retrofit direct field injection; always via DynamicRetrofit.
+
+No UI logic inside ViewModels (e.g., Toasts).
